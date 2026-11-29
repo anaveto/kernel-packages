@@ -258,6 +258,7 @@ jobs:
             - name: Dependencies
               if: steps.check-existing.outputs.exists != 'true'
               run: |
+                  dnf -y upgrade
                   dnf -y builddep fedora/kernel.spec
                   dnf -y install git gnupg2 jq sed wget
 
