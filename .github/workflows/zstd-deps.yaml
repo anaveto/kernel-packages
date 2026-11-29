@@ -1,0 +1,63 @@
+name: zstd CLI and libzstd on Fedora 45
+on:
+    push:
+        branches: ['ci/zstd-deps']
+jobs:
+    shipped:
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        container: fedora:45
+        steps:
+            - name: libzstd-devel from updates on the fedora:45 image
+              run: |
+                  rpm -q zstd libzstd
+                  dnf -y install libzstd-devel
+                  rpm -q zstd libzstd libzstd-devel
+                  if echo test | zstd -19 -c > /dev/null; then echo "RESULT shipped: zstd CLI works"; else echo "RESULT shipped: zstd CLI fails"; fi
+    build:
+        runs-on: ubuntu-latest
+        timeout-minutes: 40
+        container: fedora:45
+        steps:
+            - name: Build rawhide 1.6.0-2 and a Conflicts variant 1.6.0-3 for fc45
+              run: |
+                  dnf -y upgrade
+                  dnf -y install git rpm-build createrepo_c
+                  git clone https://src.fedoraproject.org/rpms/zstd.git /src
+                  cd /src && git checkout 599b369fed07971d9b3a4d3f139903419cfbcca8
+                  dnf -y builddep zstd.spec
+                  curl -sSfL -o zstd-1.6.0.tar.gz https://src.fedoraproject.org/repo/pkgs/rpms/zstd/zstd-1.6.0.tar.gz/sha512/1f0cff634c27ab066621ceeed359479f7e8a7dfe70f23076c04adb03271704b89293f9f78f7ce94485e969bcb04270c2700eaeb12b3dd32ba957c000236b3c32/zstd-1.6.0.tar.gz
+                  echo "1f0cff634c27ab066621ceeed359479f7e8a7dfe70f23076c04adb03271704b89293f9f78f7ce94485e969bcb04270c2700eaeb12b3dd32ba957c000236b3c32  zstd-1.6.0.tar.gz" | sha512sum -c
+                  rpmbuild -bb --nocheck --define "_sourcedir /src" --define "_rpmdir /out/req" zstd.spec
+                  sed -e 's/^Release:        2%{?dist}/Release:        3%{?dist}/' \
+                      -e '/^Summary:        Zstd shared library/a Conflicts:      %{name} < %{version}' zstd.spec > zstd-conflicts.spec
+                  diff zstd.spec zstd-conflicts.spec || true
+                  rpmbuild -bb --nocheck --define "_sourcedir /src" --define "_rpmdir /out/conflicts" zstd-conflicts.spec
+                  createrepo_c /out/req && createrepo_c /out/conflicts
+                  find /out -name '*.rpm' | sort
+                  for f in /out/*/x86_64/zstd-1.*.rpm /out/*/x86_64/libzstd-1.*.rpm; do echo "== $f"; rpm -qp --requires --conflicts "$f" | grep -i zstd; done
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: zstd-fc45-repos
+                  path: /out
+                  retention-days: 3
+    install:
+        needs: build
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        container: fedora:45
+        strategy:
+            fail-fast: false
+            matrix:
+                variant: [req, conflicts]
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  name: zstd-fc45-repos
+                  path: /out
+            - name: libzstd-devel from the ${{ matrix.variant }} build on the fedora:45 image
+              run: |
+                  rpm -q zstd libzstd
+                  dnf -y --repofrompath=fix,/out/${{ matrix.variant }} --setopt=fix.gpgcheck=0 --setopt=fix.priority=1 install libzstd-devel
+                  rpm -q zstd libzstd libzstd-devel
+                  if echo test | zstd -19 -c > /dev/null; then echo "RESULT ${{ matrix.variant }}: zstd CLI works"; else echo "RESULT ${{ matrix.variant }}: zstd CLI fails"; fi
