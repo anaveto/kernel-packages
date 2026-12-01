@@ -2258,10 +2258,6 @@ static int msi_resume(struct hid_device *hdev)
 	if (ep == CLAW_XINPUT_CFG_INTF_IN || ep == CLAW_DINPUT_CFG_INTF_IN)
 		return claw_resume(hdev);
 
-	/* Delayed ACKs across suspend will not arrive after resume. */
-	scoped_guard(mutex, &drvdata->cfg_mutex)
-		claw_clear_ack_windows(drvdata);
-
 	return 0;
 }
 
@@ -2276,6 +2272,10 @@ static int claw_suspend(struct hid_device *hdev)
 	cancel_delayed_work_sync(&drvdata->cfg_resume);
 	cancel_delayed_work_sync(&drvdata->cfg_setup);
 	cancel_delayed_work_sync(&drvdata->rgb_queue);
+
+	/* Delayed ACKs across suspend will not arrive after resume. */
+	scoped_guard(mutex, &drvdata->cfg_mutex)
+		claw_clear_ack_windows(drvdata);
 
 	guard(mutex)(&drvdata->rom_mutex);
 	guard(mutex)(&drvdata->cfg_mutex);
