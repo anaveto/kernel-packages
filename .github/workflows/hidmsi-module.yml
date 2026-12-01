@@ -25,15 +25,17 @@ jobs:
       - name: Build
         run: |
           KDIR=/usr/src/kernels/7.3.6-ogc1.98.fc45.x86_64
-          for v in v6; do
+          for v in v6 inj; do
             make -C $KDIR M=$PWD/hidmsi/$v W=1 modules 2>&1 | tee hidmsi/$v/build.log
             modinfo hidmsi/$v/hid-msi.ko | grep -E 'vermagic|srcversion'
           done
-          ! grep -E "warning:|error:" hidmsi/v6/build.log | grep -v "pahole version"
-          sha256sum hidmsi/v6/hid-msi.ko
+          ! grep -E "warning:|error:" hidmsi/v6/build.log hidmsi/inj/build.log | grep -v "pahole version"
+          sha256sum hidmsi/v6/hid-msi.ko hidmsi/inj/hid-msi.ko
       - uses: actions/upload-artifact@v4
         with:
           name: hid-msi-modules
           path: |
             hidmsi/v6/hid-msi.ko
             hidmsi/v6/build.log
+            hidmsi/inj/hid-msi.ko
+            hidmsi/inj/build.log
