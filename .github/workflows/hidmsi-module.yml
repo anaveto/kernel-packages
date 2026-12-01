@@ -1,7 +1,7 @@
 name: hid-msi test modules
 on:
   push:
-    branches: [claw-hidmsi-reread-test]
+    branches: [claw-hidmsi-v6-test]
 permissions:
   actions: read
   contents: read
@@ -9,32 +9,31 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: fedora:45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: kernel-7.3.3-ogc1.91-fc45
-          run-id: 43874001439
+          name: kernel-7.3.6-ogc1.98-fc45
+          run-id: 46247066084
           github-token: ${{ github.token }}
           path: rpms
-      - name: Install kernel-devel 7.3.3-ogc1.91
+      - name: Install kernel-devel 7.3.6-ogc1.98
         run: |
           find rpms -name 'kernel-devel-7*.rpm' ! -name '*matched*'
           dnf install -y gcc make elfutils-libelf-devel kmod dwarves $(find rpms -name 'kernel-devel-7*.rpm' ! -name '*matched*')
       - name: Build
         run: |
-          KDIR=/usr/src/kernels/7.3.3-ogc1.91.fc45.x86_64
-          for v in inj fix; do
+          KDIR=/usr/src/kernels/7.3.6-ogc1.98.fc45.x86_64
+          for v in v6; do
             make -C $KDIR M=$PWD/hidmsi/$v W=1 modules 2>&1 | tee hidmsi/$v/build.log
             modinfo hidmsi/$v/hid-msi.ko | grep -E 'vermagic|srcversion'
           done
-          ! grep -E "warning:|error:" hidmsi/inj/build.log hidmsi/fix/build.log | grep -v "pahole version"
-          sha256sum hidmsi/inj/hid-msi.ko hidmsi/fix/hid-msi.ko
+          ! grep -E "warning:|error:" hidmsi/v6/build.log | grep -v "pahole version"
+          sha256sum hidmsi/v6/hid-msi.ko
       - uses: actions/upload-artifact@v4
         with:
           name: hid-msi-modules
           path: |
-            hidmsi/inj/hid-msi.ko
-            hidmsi/inj/build.log
-            hidmsi/fix/hid-msi.ko
-            hidmsi/fix/build.log
+            hidmsi/v6/hid-msi.ko
+            hidmsi/v6/build.log
