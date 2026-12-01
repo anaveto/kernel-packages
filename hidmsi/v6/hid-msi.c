@@ -21,6 +21,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/hid.h>
+#include <linux/jiffies.h>
 #include <linux/kobject.h>
 #include <linux/led-class-multicolor.h>
 #include <linux/leds.h>
@@ -339,6 +340,12 @@ struct claw_drvdata {
 	spinlock_t profile_lock; /* Lock for profile_pending read/write */
 	struct hid_device *hdev;
 	bool orphan_ack_pending;
+	struct completion rom_sync_complete;
+	unsigned long rom_sync_min_ack; /* earliest jiffies for commit ACK */
+	unsigned long rom_sync_until; /* SYNC_TO_ROM delayed ACK deadline */
+	unsigned long ack_quiet_until; /* quiet deadline before profile write */
+	bool rom_sync_pending; /* guarded by cmd_lock */
+	bool ack_quiet_pending; /* guarded by cmd_lock */
 	struct mutex cfg_mutex; /* mutex for synchronous data */
 	struct mutex rom_mutex; /* mutex for SYNC_TO_ROM calls */
 	spinlock_t cmd_lock; /* Lock for cmd data read/write */
@@ -436,7 +443,7 @@ static int claw_gamepad_mode_event(struct claw_drvdata *drvdata,
 		drvdata->gamepad_mode = cmd_rep->data[0];
 		drvdata->mkeys_function = cmd_rep->data[1];
 		drvdata->mode_reports++;
-		if (changed)
+		if (changed && drvdata->waiting_cmd != CLAW_COMMAND_TYPE_READ_GAMEPAD_MODE)
 			drvdata->mode_event_owed = true;
 	}
 
@@ -533,6 +540,30 @@ static int claw_profile_event(struct claw_drvdata *drvdata, struct claw_command_
 	return 0;
 }
 
+static unsigned long claw_ack_window_remaining(struct claw_drvdata *drvdata,
+					       bool *pending, unsigned long until)
+{
+	lockdep_assert_held(&drvdata->cmd_lock);
+
+	if (!*pending)
+		return 0;
+
+	if (time_before(jiffies, until))
+		return until - jiffies;
+
+	*pending = false;
+	return 0;
+}
+
+static void claw_clear_ack_windows(struct claw_drvdata *drvdata)
+{
+	scoped_guard(spinlock_irqsave, &drvdata->cmd_lock) {
+		drvdata->rom_sync_pending = false;
+		drvdata->ack_quiet_pending = false;
+		complete_all(&drvdata->rom_sync_complete);
+	}
+}
+
 static int claw_raw_event(struct claw_drvdata *drvdata, struct hid_report *report,
 			  u8 *data, int size)
 {
@@ -572,6 +603,25 @@ static int claw_raw_event(struct claw_drvdata *drvdata, struct hid_report *repor
 
 		break;
 	case CLAW_COMMAND_TYPE_ACK:
+		/*
+		 * SYNC_TO_ROM can emit an immediate ACK (~4 ms) and a flash
+		 * commit ACK (~515-565 ms), or only the commit ACK. Once a
+		 * commit-window 0x06 arrives outside an active TX quiet
+		 * window, mark the ROM sync settled and open a 35 ms quiet
+		 * window to absorb any timeout-0 ACKs (e.g. SWITCH_MODE)
+		 * that the MCU queued behind the flash commit.
+		 */
+		if (!claw_ack_window_remaining(drvdata,
+					       &drvdata->ack_quiet_pending,
+					       drvdata->ack_quiet_until) &&
+		    drvdata->rom_sync_pending &&
+		    time_after_eq(jiffies, drvdata->rom_sync_min_ack)) {
+			drvdata->rom_sync_pending = false;
+			drvdata->ack_quiet_until = jiffies + msecs_to_jiffies(35) + 1;
+			drvdata->ack_quiet_pending = true;
+			complete_all(&drvdata->rom_sync_complete);
+		}
+
 		if (drvdata->orphan_ack_pending) {
 			drvdata->orphan_ack_pending = false;
 			complete(&drvdata->orphan_ack_complete);
@@ -581,13 +631,11 @@ static int claw_raw_event(struct claw_drvdata *drvdata, struct hid_report *repor
 		if (drvdata->waiting_cmd != CLAW_COMMAND_TYPE_WRITE_PROFILE_DATA) {
 			/*
 			 * Only WRITE_PROFILE_DATA waits for a generic 0x06 ACK;
-			 * reads wait for their own ACK command type. SYNC_TO_ROM
-			 * answers twice (an immediate ACK and a flash commit ACK
-			 * ~560 ms later) and SWITCH_MODE can answer with a second
-			 * delayed ACK as well; the first is consumed above, so any
-			 * 0x06 arriving here is a leftover of an already finished
-			 * command. Ignore it instead of completing the pending
-			 * read early.
+			 * reads wait for their own ACK command type. Delayed
+			 * 0x06 ACKs from SYNC_TO_ROM (~515-565 ms) or
+			 * SWITCH_MODE (~15-21 ms) arrive after timeout-0
+			 * returns and must not complete an in-flight read
+			 * early.
 			 */
 			dev_dbg(&drvdata->hdev->dev,
 				"Got unexpected ACK from MCU, ignoring (waiting CMD: %x)\n",
@@ -647,6 +695,27 @@ static int __claw_hw_output_report(struct hid_device *hdev, u8 index, u8 *data,
 			drvdata->orphan_ack_pending = false;
 	}
 
+	/*
+	 * Drain any 35 ms 0x06 quiet window (from a non-sync timeout-0 command
+	 * such as SWITCH_MODE/RESET_DEVICE, or right after a SYNC_TO_ROM
+	 * commit ACK when queued timeout-0 ACKs may burst) before sending
+	 * WRITE_PROFILE_DATA so a leftover 0x06 cannot complete it early.
+	 */
+	if (index == CLAW_COMMAND_TYPE_WRITE_PROFILE_DATA) {
+		for (;;) {
+			unsigned long remaining;
+
+			scoped_guard(spinlock_irqsave, &drvdata->cmd_lock)
+				remaining = claw_ack_window_remaining(drvdata,
+								      &drvdata->ack_quiet_pending,
+								      drvdata->ack_quiet_until);
+			if (!remaining)
+				break;
+			if (msleep_interruptible(jiffies_to_msecs(remaining) + 1))
+				return -ERESTARTSYS;
+		}
+	}
+
 	if (header_size + len > CLAW_PACKET_SIZE) {
 		dev_info(&drvdata->hdev->dev, "Bad header size: %zu", header_size + len);
 		return -EINVAL;
@@ -668,9 +737,20 @@ static int __claw_hw_output_report(struct hid_device *hdev, u8 index, u8 *data,
 			drvdata->waiting_cmd = index;
 			drvdata->cmd_status = -ETIMEDOUT;
 		} else {
+			unsigned long now = jiffies;
+
 			reinit_completion(&drvdata->orphan_ack_complete);
 			drvdata->waiting_cmd = CLAW_COMMAND_TYPE_NONE;
 			drvdata->orphan_ack_pending = true;
+			if (index == CLAW_COMMAND_TYPE_SYNC_TO_ROM) {
+				reinit_completion(&drvdata->rom_sync_complete);
+				drvdata->rom_sync_min_ack = now + msecs_to_jiffies(100);
+				drvdata->rom_sync_until = now + msecs_to_jiffies(700) + 1;
+				drvdata->rom_sync_pending = true;
+			} else {
+				drvdata->ack_quiet_until = now + msecs_to_jiffies(35) + 1;
+				drvdata->ack_quiet_pending = true;
+			}
 		}
 	}
 
@@ -704,6 +784,10 @@ err:
 	scoped_guard(spinlock_irqsave, &drvdata->cmd_lock) {
 		drvdata->waiting_cmd = CLAW_COMMAND_TYPE_NONE;
 		drvdata->orphan_ack_pending = false;
+		if (!timeout && index == CLAW_COMMAND_TYPE_SYNC_TO_ROM) {
+			drvdata->rom_sync_pending = false;
+			complete_all(&drvdata->rom_sync_complete);
+		}
 	}
 	return ret;
 }
@@ -712,6 +796,47 @@ static int claw_hw_output_report(struct hid_device *hdev, u8 index, u8 *data,
 				 size_t len, unsigned int timeout)
 {
 	struct claw_drvdata *drvdata = hid_get_drvdata(hdev);
+
+	if (index == CLAW_COMMAND_TYPE_SYNC_TO_ROM)
+		lockdep_assert_held(&drvdata->rom_mutex);
+
+	/*
+	 * Wait outside cfg_mutex for any pending SYNC_TO_ROM flash-commit ACK
+	 * window to settle before issuing WRITE_PROFILE_DATA, so reads and
+	 * mode switches stay unblocked and a delayed ~515-565 ms 0x06 cannot
+	 * complete WRITE_PROFILE_DATA early. Callers of WRITE_PROFILE_DATA
+	 * and SYNC_TO_ROM hold rom_mutex, so no new SYNC_TO_ROM can re-arm
+	 * rom_sync_complete while waiting here.
+	 */
+	if (index == CLAW_COMMAND_TYPE_WRITE_PROFILE_DATA) {
+		unsigned long remaining;
+
+		lockdep_assert_held(&drvdata->rom_mutex);
+
+		scoped_guard(spinlock_irqsave, &drvdata->cmd_lock)
+			remaining = claw_ack_window_remaining(drvdata,
+							      &drvdata->rom_sync_pending,
+							      drvdata->rom_sync_until);
+
+		if (remaining) {
+			struct completion *sync = &drvdata->rom_sync_complete;
+			long wret;
+
+			wret = wait_for_completion_interruptible_timeout(sync, remaining);
+			if (wret < 0)
+				return wret;
+
+			scoped_guard(spinlock_irqsave, &drvdata->cmd_lock) {
+				if (wret == 0 ||
+				    !claw_ack_window_remaining(drvdata,
+							       &drvdata->rom_sync_pending,
+							       drvdata->rom_sync_until)) {
+					drvdata->rom_sync_pending = false;
+					complete_all(sync);
+				}
+			}
+		}
+	}
 
 	guard(mutex)(&drvdata->cfg_mutex);
 	return __claw_hw_output_report(hdev, index, data, len, timeout);
@@ -1982,6 +2107,8 @@ static int claw_probe(struct hid_device *hdev, u8 ep)
 	spin_lock_init(&drvdata->rumble_lock);
 	init_completion(&drvdata->orphan_ack_complete);
 	init_completion(&drvdata->send_cmd_complete);
+	init_completion(&drvdata->rom_sync_complete);
+	complete_all(&drvdata->rom_sync_complete);
 	INIT_DELAYED_WORK(&drvdata->cfg_resume, &cfg_resume_fn);
 	INIT_DELAYED_WORK(&drvdata->cfg_setup, &cfg_setup_fn);
 	INIT_DELAYED_WORK(&drvdata->rgb_queue, &claw_rgb_queue_fn);
@@ -2064,6 +2191,8 @@ static void claw_remove(struct hid_device *hdev)
 	/* gp_registered is false now, so no new mode event can be queued */
 	cancel_delayed_work_sync(&drvdata->mode_event);
 
+	claw_clear_ack_windows(drvdata);
+
 	if (gp_registered)
 		device_remove_group(&hdev->dev, &claw_gamepad_attr_group);
 
@@ -2128,6 +2257,10 @@ static int msi_resume(struct hid_device *hdev)
 	ep = ret;
 	if (ep == CLAW_XINPUT_CFG_INTF_IN || ep == CLAW_DINPUT_CFG_INTF_IN)
 		return claw_resume(hdev);
+
+	/* Delayed ACKs across suspend will not arrive after resume. */
+	scoped_guard(mutex, &drvdata->cfg_mutex)
+		claw_clear_ack_windows(drvdata);
 
 	return 0;
 }
