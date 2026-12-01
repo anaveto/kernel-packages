@@ -1,0 +1,33 @@
+name: OGC rebase compile check
+on:
+  push:
+    branches: [claw-ogc-rebase-check]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: OGC features/msi-claw 57be6b41
+        run: |
+          git init -q linux && cd linux
+          git fetch -q --depth=1 https://github.com/OpenGamingCollective/linux.git 57be6b41ac2c9ecf97357d625f9d79bb03be6e65
+          git checkout -q FETCH_HEAD
+          cp ../ogc/hid-msi.c drivers/hid/hid-msi.c
+          cp ../ogc/battery.c drivers/acpi/battery.c
+          git status --short
+          git diff --stat
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q flex bison libelf-dev libssl-dev bc
+      - name: Compile drivers/hid/hid-msi.o and drivers/acpi/battery.o
+        working-directory: linux
+        run: |
+          make -s x86_64_defconfig
+          scripts/config -e ACPI -e ACPI_BATTERY -e HID -e USB_HID -m HID_MSI
+          make -s olddefconfig
+          grep -E '^CONFIG_(HID_MSI|ACPI_BATTERY)=' .config
+          make -j"$(nproc)" W=1 drivers/hid/hid-msi.o drivers/acpi/battery.o 2>&1 | tee build.log
+          test -f drivers/hid/hid-msi.o && test -f drivers/acpi/battery.o
+          ! grep -E '(hid-msi|battery)\.c.*(warning|error):' build.log
