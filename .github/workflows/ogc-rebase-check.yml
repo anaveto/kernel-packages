@@ -10,10 +10,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: OGC features/msi-claw 57be6b41
+      - name: OGC features/msi-claw 62608330
         run: |
           git init -q linux && cd linux
-          git fetch -q --depth=1 https://github.com/OpenGamingCollective/linux.git 57be6b41ac2c9ecf97357d625f9d79bb03be6e65
+          git fetch -q --depth=1 https://github.com/OpenGamingCollective/linux.git 62608330edf4bfdcc0fa3bc0e7de23971da533d3
           git checkout -q FETCH_HEAD
           cp ../ogc/hid-msi.c drivers/hid/hid-msi.c
           cp ../ogc/battery.c drivers/acpi/battery.c
