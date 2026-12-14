@@ -1351,8 +1351,12 @@ static int claw_read_rgb_config(struct hid_device *hdev)
 		data[1] = (read_addr >> 8) & 0xff;
 		data[2] = read_addr & 0x00ff;
 		ret = claw_hw_output_report(hdev, CLAW_COMMAND_TYPE_READ_PROFILE, data, len, 25);
-		if (ret)
+		if (ret) {
+			/* A late ACK for a timed out read must not land in rgb_frames[] */
+			scoped_guard(spinlock_irqsave, &drvdata->profile_lock)
+				drvdata->profile_pending = CLAW_NO_PENDING;
 			return ret;
+		}
 
 		read_addr += CLAW_RGB_FRAME_OFFSET;
 	}
@@ -1361,12 +1365,11 @@ static int claw_read_rgb_config(struct hid_device *hdev)
 }
 
 /* Send RGB configuration to device */
-static int claw_write_rgb_state(struct claw_drvdata *drvdata)
+static int claw_write_rgb_state(struct claw_drvdata *drvdata, u32 gen)
 {
 	struct claw_rgb_report report = { {0x01, 0}, CLAW_RGB_FRAME_OFFSET, 0x00,
 			drvdata->rgb_frame_count, 0x09, 0, 0 };
 	u16 write_addr = drvdata->rgb_addr;
-	u32 gen;
 	int f, ret;
 
 	if (!drvdata->rgb_addr)
@@ -1378,7 +1381,6 @@ static int claw_write_rgb_state(struct claw_drvdata *drvdata)
 	scoped_guard(spinlock_irqsave, &drvdata->frame_lock) {
 		report.speed = drvdata->rgb_speed;
 		report.brightness = drvdata->rgb_brightness;
-		gen = drvdata->rgb_gen;
 	}
 
 	guard(mutex)(&drvdata->rom_mutex);
@@ -1428,7 +1430,7 @@ static void claw_frame_fill_solid(struct rgb_frame *frame, struct rgb_zone zone)
 }
 
 /* Apply solid effect (1 frame, no color) */
-static int claw_apply_disabled(struct claw_drvdata *drvdata)
+static int claw_apply_disabled(struct claw_drvdata *drvdata, u32 gen)
 {
 	struct rgb_zone off = { 0x00, 0x00, 0x00};
 
@@ -1437,11 +1439,11 @@ static int claw_apply_disabled(struct claw_drvdata *drvdata)
 		claw_frame_fill_solid(&drvdata->rgb_frames[0], off);
 	}
 
-	return claw_write_rgb_state(drvdata);
+	return claw_write_rgb_state(drvdata, gen);
 }
 
 /* Apply solid effect (1 frame, all zones same color) */
-static int claw_apply_monocolor(struct claw_drvdata *drvdata)
+static int claw_apply_monocolor(struct claw_drvdata *drvdata, u32 gen)
 {
 	scoped_guard(spinlock_irqsave, &drvdata->frame_lock) {
 		struct rgb_zone zone = drvdata->rgb_color;
@@ -1450,11 +1452,11 @@ static int claw_apply_monocolor(struct claw_drvdata *drvdata)
 		claw_frame_fill_solid(&drvdata->rgb_frames[0], zone);
 	}
 
-	return claw_write_rgb_state(drvdata);
+	return claw_write_rgb_state(drvdata, gen);
 }
 
 /* Apply breathe effect (2 frames: color -> off) */
-static int claw_apply_breathe(struct claw_drvdata *drvdata)
+static int claw_apply_breathe(struct claw_drvdata *drvdata, u32 gen)
 {
 	static const struct rgb_zone off = { 0, 0, 0 };
 
@@ -1466,11 +1468,11 @@ static int claw_apply_breathe(struct claw_drvdata *drvdata)
 		claw_frame_fill_solid(&drvdata->rgb_frames[1], off);
 	}
 
-	return claw_write_rgb_state(drvdata);
+	return claw_write_rgb_state(drvdata, gen);
 }
 
 /* Apply chroma effect (6 frames: rainbow cycle, all zones sync) */
-static int claw_apply_chroma(struct claw_drvdata *drvdata)
+static int claw_apply_chroma(struct claw_drvdata *drvdata, u32 gen)
 {
 	static const struct rgb_zone colors[] = {
 		{255,   0,   0},  /* red     */
@@ -1490,11 +1492,11 @@ static int claw_apply_chroma(struct claw_drvdata *drvdata)
 			claw_frame_fill_solid(&drvdata->rgb_frames[f], colors[f]);
 	}
 
-	return claw_write_rgb_state(drvdata);
+	return claw_write_rgb_state(drvdata, gen);
 }
 
 /* Apply rainbow effect (4 frames: rotating colors around joysticks) */
-static int claw_apply_rainbow(struct claw_drvdata *drvdata)
+static int claw_apply_rainbow(struct claw_drvdata *drvdata, u32 gen)
 {
 	static const struct rgb_zone colors[] = {
 		{255,   0,   0},  /* red   */
@@ -1517,7 +1519,7 @@ static int claw_apply_rainbow(struct claw_drvdata *drvdata)
 		}
 	}
 
-	return claw_write_rgb_state(drvdata);
+	return claw_write_rgb_state(drvdata, gen);
 }
 
 /*
@@ -1526,7 +1528,7 @@ static int claw_apply_rainbow(struct claw_drvdata *drvdata)
  * Left joystick: ice blue -> dark -> fire red -> dark (counter-clockwise)
  * ABXY: fire red -> dark -> ice blue -> dark
  */
-static int claw_apply_frostfire(struct claw_drvdata *drvdata)
+static int claw_apply_frostfire(struct claw_drvdata *drvdata, u32 gen)
 {
 	static const struct rgb_zone colors[] = {
 		{255,   0,   0},  /* fire red */
@@ -1549,7 +1551,7 @@ static int claw_apply_frostfire(struct claw_drvdata *drvdata)
 		}
 	}
 
-	return claw_write_rgb_state(drvdata);
+	return claw_write_rgb_state(drvdata, gen);
 }
 
 /* multi_intensity_store() writes subled_info under led_access */
@@ -1573,6 +1575,13 @@ static int claw_apply_rgb_state(struct claw_drvdata *drvdata)
 {
 	enum claw_rgb_effect_index effect;
 	bool enabled;
+	u32 gen;
+
+	/* Sample the generation before composing frames so an update
+	 * landing during the write keeps rgb_dirty set.
+	 */
+	scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
+		gen = drvdata->rgb_gen;
 
 	claw_rgb_snapshot_color(drvdata);
 
@@ -1582,19 +1591,19 @@ static int claw_apply_rgb_state(struct claw_drvdata *drvdata)
 	}
 
 	if (!enabled)
-		return claw_apply_disabled(drvdata);
+		return claw_apply_disabled(drvdata, gen);
 
 	switch (effect) {
 	case CLAW_RGB_EFFECT_MONOCOLOR:
-		return claw_apply_monocolor(drvdata);
+		return claw_apply_monocolor(drvdata, gen);
 	case CLAW_RGB_EFFECT_BREATHE:
-		return claw_apply_breathe(drvdata);
+		return claw_apply_breathe(drvdata, gen);
 	case CLAW_RGB_EFFECT_CHROMA:
-		return claw_apply_chroma(drvdata);
+		return claw_apply_chroma(drvdata, gen);
 	case CLAW_RGB_EFFECT_RAINBOW:
-		return claw_apply_rainbow(drvdata);
+		return claw_apply_rainbow(drvdata, gen);
 	case CLAW_RGB_EFFECT_FROSTFIRE:
-		return claw_apply_frostfire(drvdata);
+		return claw_apply_frostfire(drvdata, gen);
 	default:
 		dev_err(&drvdata->hdev->dev, "No supported rgb_effect selected\n");
 		return -EINVAL;
@@ -1623,11 +1632,14 @@ static void claw_rgb_queue_fn(struct work_struct *work)
 
 static void claw_rgb_schedule(struct claw_drvdata *drvdata)
 {
-	scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
+	/* One section, so no writer sees the new generation before the
+	 * dirty store.
+	 */
+	scoped_guard(spinlock_irqsave, &drvdata->frame_lock) {
 		drvdata->rgb_gen++;
-
-	/* Pairs with the loads in cfg_resume_fn and cfg_setup_fn */
-	smp_store_release(&drvdata->rgb_dirty, true);
+		/* Pairs with the loads in cfg_resume_fn and cfg_setup_fn */
+		smp_store_release(&drvdata->rgb_dirty, true);
+	}
 
 	mod_delayed_work(system_dfl_wq, &drvdata->rgb_queue, msecs_to_jiffies(50));
 }
@@ -1646,6 +1658,10 @@ static ssize_t effect_store(struct device *dev,
 		if (!smp_load_acquire(&drvdata->rgb_registered))
 			return -ENODEV;
 	}
+
+	/* Pairs with smp_store_release in cfg_setup_fn */
+	if (smp_load_acquire(&drvdata->resync))
+		return -EAGAIN;
 
 	ret = sysfs_match_string(claw_rgb_effect_text, buf);
 	if (ret < 0)
@@ -1715,6 +1731,10 @@ static ssize_t enabled_store(struct device *dev,
 			return -ENODEV;
 	}
 
+	/* Pairs with smp_store_release in cfg_setup_fn */
+	if (smp_load_acquire(&drvdata->resync))
+		return -EAGAIN;
+
 	ret = kstrtobool(buf, &val);
 	if (ret)
 		return ret;
@@ -1769,6 +1789,10 @@ static ssize_t speed_store(struct device *dev, struct device_attribute *attr,
 		if (!smp_load_acquire(&drvdata->rgb_registered))
 			return -ENODEV;
 	}
+
+	/* Pairs with smp_store_release in cfg_setup_fn */
+	if (smp_load_acquire(&drvdata->resync))
+		return -EAGAIN;
 
 	ret = kstrtouint(buf, 10, &val);
 	if (ret)
@@ -1828,8 +1852,10 @@ static void claw_led_brightness_set(struct led_classdev *led_cdev,
 			return;
 	}
 
+	/* LED core blink teardown hands over an unclamped value */
 	scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
-		drvdata->rgb_brightness = brightness;
+		drvdata->rgb_brightness = min_t(unsigned int, brightness,
+						led_cdev->max_brightness);
 
 	claw_rgb_schedule(drvdata);
 }
@@ -1881,8 +1907,11 @@ static void cfg_setup_fn(struct work_struct *work)
 	struct delayed_work *dwork = container_of(work, struct delayed_work, work);
 	struct claw_drvdata *drvdata = container_of(dwork, struct claw_drvdata, cfg_setup);
 	bool gamepad_ready = false, rgb_ready = false, gp_registered, rgb_registered;
-	bool dirty;
+	bool was_resync, dirty;
 	int ret;
+
+	/* Pairs with smp_store_release from claw_resume */
+	was_resync = smp_load_acquire(&drvdata->resync);
 
 	ret = claw_hw_output_report(drvdata->hdev, CLAW_COMMAND_TYPE_READ_GAMEPAD_MODE,
 				    NULL, 0, 25);
@@ -1914,11 +1943,14 @@ try_gamepad:
 	if (gamepad_ready && (rgb_ready || !drvdata->rgb_addr)) {
 		/* Pairs with smp_load_acquire from cfg_resume_fn in system_percpu_wq context */
 		if (smp_load_acquire(&drvdata->resync)) {
-			/* The MCU reloaded its ROM profile on reset. The enable flag is
-			 * driver side only, so restore the default here.
+			/* The MCU reloaded its ROM profile on reset. The enable flag
+			 * is driver side only, so restore the default here. A queued
+			 * update holds a user value the MCU has not taken, keep it.
 			 */
-			scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
-				drvdata->rgb_enabled = true;
+			if (!dirty) {
+				scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
+					drvdata->rgb_enabled = true;
+			}
 			drvdata->resync_attempts = 0;
 		}
 
@@ -1976,28 +2008,40 @@ try_rgb:
 	}
 
 update_kobjects:
+	/* Pairs with smp_store_release from cfg_resume_fn */
+	if (smp_load_acquire(&drvdata->resync)) {
+		/* Suspend cut this pass short; resume reschedules setup,
+		 * so do not burn a retry on -EBUSY.
+		 */
+		if (READ_ONCE(drvdata->suspended))
+			return;
+
+		if (drvdata->resync_attempts < CLAW_RESYNC_MAX_ATTEMPTS) {
+			drvdata->resync_attempts++;
+			schedule_delayed_work(&drvdata->cfg_setup, msecs_to_jiffies(1000));
+			return;
+		}
+		dev_err(&drvdata->hdev->dev, "Giving up on MCU state re-sync\n");
+		/* Pairs with smp_load_acquire from cfg_resume_fn */
+		smp_store_release(&drvdata->resync, false);
+	}
+
 	if (gp_registered)
 		kobject_uevent(&drvdata->hdev->dev.kobj, KOBJ_CHANGE);
 	if (rgb_registered)
 		kobject_uevent(&drvdata->led_mc.led_cdev.dev->kobj, KOBJ_CHANGE);
 
-	if (rgb_ready) {
-		/* Pairs with smp_store_release from claw_rgb_schedule */
-		dirty = smp_load_acquire(&drvdata->rgb_dirty);
-		if (dirty)
-			claw_rgb_schedule(drvdata);
-	}
+	/* Arming through claw_rgb_schedule here would bump the
+	 * generation and force a second pass.
+	 */
+	if (rgb_ready && smp_load_acquire(&drvdata->rgb_dirty))
+		mod_delayed_work(system_dfl_wq, &drvdata->rgb_queue,
+				 msecs_to_jiffies(50));
 
-	/* Pairs with smp_store_release from cfg_resume_fn */
-	if (smp_load_acquire(&drvdata->resync)) {
-		if (drvdata->resync_attempts < CLAW_RESYNC_MAX_ATTEMPTS) {
-			drvdata->resync_attempts++;
-			schedule_delayed_work(&drvdata->cfg_setup, msecs_to_jiffies(1000));
-		} else {
-			dev_err(&drvdata->hdev->dev, "Giving up on MCU state re-sync\n");
-			/* Pairs with smp_load_acquire from cfg_resume_fn */
-			smp_store_release(&drvdata->resync, false);
-		}
+	if (was_resync && rgb_ready && rgb_registered) {
+		/* led_access before frame_lock, matching claw_rgb_snapshot_color() */
+		guard(mutex)(&drvdata->led_mc.led_cdev.led_access);
+		claw_rgb_seed_led_state(drvdata);
 	}
 }
 
@@ -2027,7 +2071,8 @@ static void cfg_resume_fn(struct work_struct *work)
 	if (resync || !gp_registered || !rgb_registered)
 		schedule_delayed_work(&drvdata->cfg_setup, msecs_to_jiffies(500));
 	else if (rgb_dirty)
-		claw_rgb_schedule(drvdata);
+		mod_delayed_work(system_dfl_wq, &drvdata->rgb_queue,
+				 msecs_to_jiffies(50));
 }
 
 static void claw_features_supported(struct claw_drvdata *drvdata)
@@ -2193,7 +2238,7 @@ static void claw_remove(struct hid_device *hdev)
 	if (rgb_registered)
 		device_remove_group(drvdata->led_mc.led_cdev.dev, &claw_rgb_attr_group);
 
-	cancel_delayed_work_sync(&drvdata->rgb_queue);
+	disable_delayed_work_sync(&drvdata->rgb_queue);
 
 	if (rgb_registered)
 		led_classdev_multicolor_unregister(&drvdata->led_mc);
@@ -2272,8 +2317,14 @@ static int claw_suspend(struct hid_device *hdev)
 	if (!drvdata)
 		return -ENODEV;
 
-	/* Close the gate before the cancels. claw_write_rgb_state() holds
-	 * rom_mutex, so the locks must be dropped before the cancels.
+	/* cfg_resume_fn reopens the gate and sends no MCU traffic, so
+	 * drain it before the close.
+	 */
+	cancel_delayed_work_sync(&drvdata->cfg_resume);
+
+	/* Close the gate before the remaining cancels.
+	 * claw_write_rgb_state() holds rom_mutex, so the locks must be
+	 * dropped before the cancels.
 	 */
 	{
 		guard(mutex)(&drvdata->rom_mutex);
@@ -2281,7 +2332,6 @@ static int claw_suspend(struct hid_device *hdev)
 		drvdata->suspended = true;
 	}
 
-	cancel_delayed_work_sync(&drvdata->cfg_resume);
 	cancel_delayed_work_sync(&drvdata->cfg_setup);
 	cancel_delayed_work_sync(&drvdata->rgb_queue);
 
