@@ -1,0 +1,32 @@
+name: hid-msi v6 for-next compile check
+on:
+  push:
+    branches: [hidmsi-v6-fornext-check]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: hid.git for-next 563171ca + the v6 stack's hid-msi.c
+        run: |
+          git init -q linux && cd linux
+          git fetch -q --depth=1 https://git.kernel.org/pub/scm/linux/kernel/git/hid/hid.git 563171caffa85d56de59fdf2141d41c1087df0a9
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD:drivers/hid/hid-msi.c)" = 23d731f700c90c566efa90252384a2e308ea217d
+          cp ../hidmsi/hid-msi.c drivers/hid/hid-msi.c
+          git diff --stat
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q flex bison libelf-dev libssl-dev bc
+      - name: Compile drivers/hid/hid-msi.o
+        working-directory: linux
+        run: |
+          make -s x86_64_defconfig
+          scripts/config -e HID -e USB_HID -m HID_MSI
+          make -s olddefconfig
+          grep -E '^CONFIG_HID_MSI=' .config
+          make -j"$(nproc)" W=1 drivers/hid/hid-msi.o 2>&1 | tee build.log
+          test -f drivers/hid/hid-msi.o
+          ! grep -E 'hid-msi\.c.*(warning|error):' build.log
