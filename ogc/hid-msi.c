@@ -355,7 +355,8 @@ struct claw_drvdata {
 	/* Gamepad Variables */
 	enum claw_mkeys_function_index mkeys_function;
 	enum claw_gamepad_mode_index gamepad_mode;
-	struct work_struct mode_event; /* uevent when the MCU changes the mode */
+	struct delayed_work mode_event; /* uevent when the MCU changes the mode */
+	bool mode_event_owed; /* Change owed to userspace, guarded by mode_lock */
 	unsigned int mode_reports; /* Mode reports stored, guarded by mode_lock */
 	u8 m1_codes[CLAW_KEYS_MAX];
 	u8 m2_codes[CLAW_KEYS_MAX];
@@ -400,7 +401,15 @@ static int get_endpoint_address(struct hid_device *hdev)
 
 static void claw_mode_event_fn(struct work_struct *work)
 {
-	struct claw_drvdata *drvdata = container_of(work, struct claw_drvdata, mode_event);
+	struct delayed_work *dwork = container_of(work, struct delayed_work, work);
+	struct claw_drvdata *drvdata = container_of(dwork, struct claw_drvdata, mode_event);
+
+	/* The timer can also run out on reports that changed nothing. */
+	scoped_guard(spinlock_irqsave, &drvdata->mode_lock) {
+		if (!drvdata->mode_event_owed)
+			return;
+		drvdata->mode_event_owed = false;
+	}
 
 	kobject_uevent(&drvdata->hdev->dev.kobj, KOBJ_CHANGE);
 }
@@ -410,7 +419,8 @@ static void claw_queue_mode_event(struct claw_drvdata *drvdata)
 	guard(spinlock_irqsave)(&drvdata->registration_lock);
 	/* Pairs with smp_store_release from cfg_setup_fn and claw_remove */
 	if (smp_load_acquire(&drvdata->gp_registered))
-		schedule_work(&drvdata->mode_event);
+		mod_delayed_work(system_dfl_wq, &drvdata->mode_event,
+				 msecs_to_jiffies(2100));
 }
 
 static int claw_gamepad_mode_event(struct claw_drvdata *drvdata,
@@ -433,10 +443,15 @@ static int claw_gamepad_mode_event(struct claw_drvdata *drvdata,
 		drvdata->gamepad_mode = cmd_rep->data[0];
 		drvdata->mkeys_function = cmd_rep->data[1];
 		drvdata->mode_reports++;
+		if (changed && drvdata->waiting_cmd != CLAW_COMMAND_TYPE_READ_GAMEPAD_MODE)
+			drvdata->mode_event_owed = true;
 	}
 
-	/* The MCU also changes the state by itself, e.g. on View+LB */
-	if (changed)
+	/* The MCU also changes the state by itself, e.g. on View+LB. Any report
+	 * it sends on its own pushes the event back. The caller holds cmd_lock
+	 * for the waiting_cmd read.
+	 */
+	if (drvdata->waiting_cmd != CLAW_COMMAND_TYPE_READ_GAMEPAD_MODE)
 		claw_queue_mode_event(drvdata);
 
 	return 0;
@@ -745,7 +760,15 @@ static int claw_switch_mode(struct hid_device *hdev, enum claw_mode_field field,
 
 	/* A report during the transfer can be older or newer than the write */
 	if (raced) {
-		__claw_hw_output_report(hdev, CLAW_COMMAND_TYPE_READ_GAMEPAD_MODE, NULL, 0, 25);
+		ret = __claw_hw_output_report(hdev, CLAW_COMMAND_TYPE_READ_GAMEPAD_MODE,
+					      NULL, 0, 25);
+		if (ret)
+			dev_dbg(&hdev->dev,
+				"Failed to re-read the mode after a raced write: %d\n", ret);
+
+		scoped_guard(spinlock_irqsave, &drvdata->mode_lock)
+			drvdata->mode_event_owed = true;
+
 		claw_queue_mode_event(drvdata);
 	}
 
@@ -2153,7 +2176,7 @@ static int claw_probe(struct hid_device *hdev, u8 ep)
 	INIT_DELAYED_WORK(&drvdata->cfg_resume, &cfg_resume_fn);
 	INIT_DELAYED_WORK(&drvdata->cfg_setup, &cfg_setup_fn);
 	INIT_DELAYED_WORK(&drvdata->rgb_queue, &claw_rgb_queue_fn);
-	INIT_WORK(&drvdata->mode_event, &claw_mode_event_fn);
+	INIT_DELAYED_WORK(&drvdata->mode_event, &claw_mode_event_fn);
 
 	/* For control interface: open the HID transport for sending commands. */
 	ret = hid_hw_open(hdev);
@@ -2230,7 +2253,7 @@ static void claw_remove(struct hid_device *hdev)
 	}
 
 	/* gp_registered is false now, so no new mode event can be queued */
-	cancel_work_sync(&drvdata->mode_event);
+	cancel_delayed_work_sync(&drvdata->mode_event);
 
 	if (gp_registered)
 		device_remove_group(&hdev->dev, &claw_gamepad_attr_group);
